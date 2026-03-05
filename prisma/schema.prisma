@@ -1,0 +1,331 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  USER
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum HotelStatus {
+  PENDING_APPROVAL
+  ACTIVE
+  SUSPENDED
+  INACTIVE
+}
+
+enum RoomType {
+  STANDARD
+  DELUXE
+  SUITE
+  PRESIDENTIAL
+  PENTHOUSE
+}
+
+enum CommissionStatus {
+  PENDING
+  PAID
+  DISPUTED
+}
+
+// ─── User ─────────────────────────────────────────────────────────────────────
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  name          String
+  password      String
+  role          Role      @default(USER)
+  avatar        String?
+  phone         String?
+  isEmailVerified Boolean @default(false)
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Relations
+  hotels        Hotel[]
+  bookings      Booking[]
+  reviews       Review[]
+  sessions      Session[]
+
+  @@index([email])
+  @@index([role])
+  @@map("users")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([token])
+  @@index([userId])
+  @@map("sessions")
+}
+
+// ─── Hotel ────────────────────────────────────────────────────────────────────
+
+model Hotel {
+  id          String      @id @default(cuid())
+  name        String
+  slug        String      @unique
+  description String      @db.Text
+  status      HotelStatus @default(PENDING_APPROVAL)
+  ownerId     String
+
+  // Location
+  address     String
+  city        String
+  state       String
+  country     String
+  zipCode     String
+  latitude    Float?
+  longitude   Float?
+
+  // Contact
+  phone       String?
+  email       String?
+  website     String?
+
+  // Media
+  coverImage  String?
+  images      String[]    @default([])
+
+  // Amenities stored as JSON array of strings
+  amenities   String[]    @default([])
+
+  // Policies
+  checkInTime  String      @default("14:00")
+  checkOutTime String      @default("12:00")
+  policies     String?     @db.Text
+
+  // Optimized rating storage (avoid recalculating on every read)
+  ratingAvg   Float       @default(0)
+  ratingCount Int         @default(0)
+  ratingSum   Float       @default(0)  // sum for O(1) average updates
+
+  // Commission override (null = use platform default)
+  commissionRate Float?
+
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  // Relations
+  owner       User        @relation(fields: [ownerId], references: [id])
+  rooms       Room[]
+  bookings    Booking[]
+  reviews     Review[]
+  commissions Commission[]
+
+  @@index([status])
+  @@index([city])
+  @@index([country])
+  @@index([ownerId])
+  @@index([ratingAvg])
+  @@index([slug])
+  @@map("hotels")
+}
+
+model Room {
+  id           String   @id @default(cuid())
+  hotelId      String
+  name         String
+  type         RoomType @default(STANDARD)
+  description  String?  @db.Text
+  pricePerNight Decimal @db.Decimal(10, 2)
+  capacity     Int      @default(2)
+  bedCount     Int      @default(1)
+  bathCount    Int      @default(1)
+  size         Float?   // in sqm
+  images       String[] @default([])
+  amenities    String[] @default([])
+  isAvailable  Boolean  @default(true)
+  totalRooms   Int      @default(1)  // total inventory
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  hotel        Hotel     @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  bookings     Booking[]
+
+  @@index([hotelId])
+  @@index([type])
+  @@index([pricePerNight])
+  @@index([isAvailable])
+  @@map("rooms")
+}
+
+// ─── Booking ──────────────────────────────────────────────────────────────────
+
+model Booking {
+  id             String        @id @default(cuid())
+  bookingRef     String        @unique @default(cuid())
+  userId         String
+  hotelId        String
+  roomId         String
+  status         BookingStatus @default(PENDING)
+  paymentStatus  PaymentStatus @default(PENDING)
+
+  // Dates
+  checkIn        DateTime
+  checkOut       DateTime
+  nights         Int
+
+  // Guests
+  adults         Int           @default(1)
+  children       Int           @default(0)
+
+  // Pricing (snapshot at time of booking)
+  pricePerNight  Decimal       @db.Decimal(10, 2)
+  subtotal       Decimal       @db.Decimal(10, 2)
+  taxAmount      Decimal       @db.Decimal(10, 2)  @default(0)
+  totalAmount    Decimal       @db.Decimal(10, 2)
+
+  // Commission
+  commissionRate Float
+  commissionAmount Decimal     @db.Decimal(10, 2)
+  hotelEarnings  Decimal       @db.Decimal(10, 2)
+
+  // Stripe
+  stripePaymentIntentId String? @unique
+  stripeChargeId        String?
+
+  // Guest details snapshot
+  guestName      String
+  guestEmail     String
+  guestPhone     String?
+
+  // Notes
+  specialRequests String?      @db.Text
+  internalNotes   String?      @db.Text
+
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  // Relations
+  user           User          @relation(fields: [userId], references: [id])
+  hotel          Hotel         @relation(fields: [hotelId], references: [id])
+  room           Room          @relation(fields: [roomId], references: [id])
+  review         Review?
+  commission     Commission?
+
+  @@index([userId])
+  @@index([hotelId])
+  @@index([roomId])
+  @@index([status])
+  @@index([checkIn, checkOut])
+  @@index([bookingRef])
+  @@index([createdAt])
+  @@map("bookings")
+}
+
+// ─── Review ───────────────────────────────────────────────────────────────────
+
+model Review {
+  id        String   @id @default(cuid())
+  userId    String
+  hotelId   String
+  bookingId String   @unique
+  rating    Float    // 1.0 – 5.0
+  title     String?
+  comment   String   @db.Text
+  isPublic  Boolean  @default(true)
+
+  // Sub-ratings for detailed feedback
+  cleanlinessRating Float?
+  serviceRating     Float?
+  locationRating    Float?
+  valueRating       Float?
+
+  // Moderation
+  isApproved Boolean  @default(false)
+  adminNote  String?
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  // Relations
+  user    User    @relation(fields: [userId], references: [id])
+  hotel   Hotel   @relation(fields: [hotelId], references: [id])
+  booking Booking @relation(fields: [bookingId], references: [id])
+
+  @@index([hotelId])
+  @@index([userId])
+  @@index([rating])
+  @@index([isApproved])
+  @@map("reviews")
+}
+
+// ─── Commission ───────────────────────────────────────────────────────────────
+
+model Commission {
+  id             String           @id @default(cuid())
+  bookingId      String           @unique
+  hotelId        String
+  amount         Decimal          @db.Decimal(10, 2)
+  rate           Float
+  status         CommissionStatus @default(PENDING)
+  stripeTransferId String?
+  paidAt         DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  // Relations
+  booking Booking @relation(fields: [bookingId], references: [id])
+  hotel   Hotel   @relation(fields: [hotelId], references: [id])
+
+  @@index([hotelId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("commissions")
+}
+
+// ─── Analytics Snapshots (daily aggregates for fast dashboard queries) ────────
+
+model AnalyticsSnapshot {
+  id           String   @id @default(cuid())
+  date         DateTime @db.Date
+  hotelId      String?  // null = platform-wide
+  totalBookings Int     @default(0)
+  totalRevenue  Decimal  @db.Decimal(12, 2) @default(0)
+  totalCommissions Decimal @db.Decimal(12, 2) @default(0)
+  totalGuests   Int     @default(0)
+  avgRating     Float?
+  occupancyRate Float?
+  createdAt    DateTime @default(now())
+
+  @@unique([date, hotelId])
+  @@index([date])
+  @@index([hotelId])
+  @@map("analytics_snapshots")
+}
